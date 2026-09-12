@@ -42,7 +42,7 @@ load_dotenv()
 # CONFIGURATION DEFAULTS
 # ═══════════════════════════════════════════════════════════════════════════════
 
-DEFAULT_MODEL         = "llama-3.3-70b-versatile"
+DEFAULT_MODEL         = "openai/gpt-oss-120b"
 DEFAULT_CHUNK_SIZE    = 500
 DEFAULT_CHUNK_OVERLAP = 50
 DEFAULT_TOP_K         = 5
@@ -255,16 +255,23 @@ def _verify_claim(
     claim_vec = embeddings.embed_query(claim)
     score     = _cosine(claim_vec, context_vec)
 
+    print(f"\n[DEBUG] CLAIM: {claim}")
+    print(f"[DEBUG] SCORE: {score}")
+
     if score >= SIMILARITY_THRESHOLD:
+        print("[DEBUG] → Passed by similarity threshold alone (grounded)")
         return True    # clear pass — no LLM needed
 
     if score < BORDERLINE_LOW:
+        print("[DEBUG] → Rejected by similarity threshold alone (not grounded)")
         return False   # clear fail — no LLM needed
 
+    print("[DEBUG] → Borderline, asking the LLM tiebreaker...")
     # Borderline: send to LLM for final YES/NO decision
     reply = _chat(client, model, _VERIFY_PROMPT.format(
         context=context, claim=claim
     )).upper().strip()
+    print(f"[DEBUG] → LLM tiebreaker replied: {reply}")
     return reply.startswith("YES")
 
 
