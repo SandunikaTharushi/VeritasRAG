@@ -6,7 +6,7 @@ if str(root_dir) not in sys.path:
     sys.path.append(str(root_dir))
 
 import streamlit as st
-from chat_logic import get_ai_response
+from chatbot.chat_logic import get_ai_response
 
 st.set_page_config(page_title="AI Chatbot")
 
