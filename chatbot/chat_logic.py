@@ -1,39 +1,532 @@
-"""The main entry point: get_ai_response(). Everything else lives in the other modules."""
+"""VeritasRAG chatbot: the core logic in ONE file. Keep this file stable.
+
+Anything that may change over time lives in the customize/ folder:
+  customize/settings.py        models, limits, switches, guardrail options, retry values
+  customize/prompts.py         the wording of every prompt
+  customize/knowledge_base.txt the text the chatbot answers from
+
+Order of this file: setup, helpers, knowledge base, section checks, clarification,
+and last the main function get_ai_response().
+"""
+import hashlib
+import json
 import os
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+from dotenv import load_dotenv
+from openai import OpenAI
 
 from faithfulness_guardrail.rag_faithfulness_checker import check_faithfulness
+from input_filtering.veritasrag_input_filter import InputGuardrail, GuardrailSettings
 
-from .clarification import (
-    ask_clarification,
-    evaluate_clarification_reply,
-    find_pending_clarification,
+from .customize.prompts import (
+    ANSWER_SYSTEM_PROMPT,
+    DANGLING_SYSTEM_PROMPT,
+    LOOSE_RELEVANCE_SYSTEM_PROMPT,
+    SECTION_ANSWERS_SYSTEM_PROMPT,
+    STANDALONE_SYSTEM_PROMPT,
 )
-from .clients import client, guardrail
-from .config import (
+from .customize.settings import (
     ABSTAIN_WITHOUT_EVIDENCE,
     ANSWER_MODEL,
+    CANDIDATE_SECTIONS,
+    CLARIFY_MODEL,
+    DEBUG,
+    EMBEDDING_MODEL,
+    GUARDRAIL_ENABLE_AUDIT_LOG,
+    GUARDRAIL_ENABLE_HF_MODELS,
+    GUARDRAIL_ENABLE_SEMANTIC_MATCHER,
+    GUARDRAIL_USE_PRESIDIO,
+    KB_PATH,
     MAX_CLARIFY_ATTEMPTS,
-    NO_ANSWER_SENTENCE,
+    MAX_FALLBACK_SECTIONS,
+    RETRY_ATTEMPTS,
+    RETRY_DELAY_SECONDS,
     VERIFY_AGAINST_FULL_KB,
-    debug,
-)
-from .knowledge_base import get_sections, load_knowledge_base
-from .messages import (
-    ALL_REPLY,
-    YES_REPLY,
-    give_up_message,
-    is_chitchat,
-    not_covered_message,
-    plain_messages,
-)
-from .section_checks import (
-    find_related_sections,
-    find_supporting_sections,
-    generate_answer,
-    has_dangling_reference,
-    standalone_question,
 )
 
+load_dotenv()
+
+# Fixed values the code depends on (not meant to be edited).
+CLARIFY_KEY = "clarification"
+# This exact sentence contains a phrase the checker already recognises as
+# "not in the context", so it is judged OUT OF CONTEXT.
+NO_ANSWER_SENTENCE = "This information is not in the provided context."
+
+
+# ==========================================================================
+# 1. SETUP: debug printer, OpenRouter client, input guardrail, retry
+# ==========================================================================
+
+def debug(label, value=""):
+    if DEBUG:
+        print(f"[VERITAS DEBUG] {label}: {value}")
+
+
+client = OpenAI(
+    api_key=os.getenv("OPENROUTER_API_KEY"),
+    base_url="https://openrouter.ai/api/v1",
+)
+
+guardrail = InputGuardrail(
+    GuardrailSettings(
+        enable_hf_models=GUARDRAIL_ENABLE_HF_MODELS,
+        enable_semantic_matcher=GUARDRAIL_ENABLE_SEMANTIC_MATCHER,
+        use_presidio=GUARDRAIL_USE_PRESIDIO,
+        enable_audit_log=GUARDRAIL_ENABLE_AUDIT_LOG,
+    )
+)
+
+
+def chat_create(**kwargs):
+    """client.chat.completions.create with a short retry (helps with 402 / connection blips)."""
+    last_error = None
+    for attempt in range(RETRY_ATTEMPTS):
+        try:
+            return client.chat.completions.create(**kwargs)
+        except Exception as e:
+            last_error = e
+            if attempt < RETRY_ATTEMPTS - 1:
+                time.sleep(RETRY_DELAY_SECONDS * (attempt + 1))
+    raise last_error
+
+
+# ==========================================================================
+# 2. HELPERS: fixed replies, chit-chat check, JSON parsing, chat history
+# ==========================================================================
+
+CHITCHAT_PATTERNS = re.compile(
+    r"^\s*(hi|hello|hey|good morning|good afternoon|good evening|"
+    r"thanks|thank you|bye|goodbye|how are you|what's up)\s*[!.?]*\s*$",
+    re.I,
+)
+
+YES_REPLY = re.compile(
+    r"^\s*(yes|yeah|yep|yup|sure|ok|okay|correct|right|exactly|that'?s (right|correct)|yes please)\b[\s.!]*$",
+    re.I,
+)
+ALL_REPLY = re.compile(r"^\s*(all( of them)?|both|every one|everything)\b[\s.!]*$", re.I)
+
+
+def is_chitchat(text: str) -> bool:
+    return bool(CHITCHAT_PATTERNS.match(text.strip()))
+
+
+def not_covered_message(sections) -> str:
+    """Shown when the faithfulness checker says OUT OF CONTEXT."""
+    msg = "I couldn't find that in my knowledge base."
+    titles = [s["title"] for s in sections]
+    if titles:
+        msg += " I can help with: " + ", ".join(titles) + "."
+    return msg
+
+
+def give_up_message(sections) -> str:
+    msg = (
+        "I'm still not sure what you need. Could you rewrite your full "
+        "question in one message with a bit more detail?"
+    )
+    titles = [s["title"] for s in sections]
+    if titles:
+        msg += " I can help with: " + ", ".join(titles) + "."
+    return msg
+
+
+def parse_json(text: str) -> dict:
+    """Pull the first JSON object out of a model reply (tolerates ```json fences)."""
+    match = re.search(r"\{.*\}", text, flags=re.S)
+    if not match:
+        raise ValueError("no JSON object found in model reply")
+    return json.loads(match.group(0))
+
+
+def plain_messages(messages):
+    """Copy of the chat history with ONLY role/content (drops our extra keys)."""
+    return [{"role": m["role"], "content": m["content"]} for m in messages]
+
+
+def history_snippet(history_messages, limit: int = 6) -> str:
+    return "\n".join(
+        f"{m['role']}: {m['content']}"
+        for m in history_messages[-limit:]
+        if m.get("role") in ("user", "assistant")
+    )
+
+
+# ==========================================================================
+# 3. KNOWLEDGE BASE: load, split into sections, embeddings, ranking
+# ==========================================================================
+
+def load_knowledge_base() -> str:
+    try:
+        with open(KB_PATH, "r", encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def split_sections(kb_text: str) -> list:
+    """
+    Split the KB into sections: [{"title": ..., "text": ...}].
+    A heading is a short line with a blank line before it and text right after.
+    Falls back to paragraphs when the KB has no headings.
+    """
+    lines = kb_text.splitlines()
+    sections, current = [], None
+    for i, raw in enumerate(lines):
+        line = raw.strip()
+        is_heading = (
+                i > 0
+                and bool(line)
+                and not lines[i - 1].strip()
+                and i + 1 < len(lines)
+                and bool(lines[i + 1].strip())
+                and len(line) <= 60
+                and not line.endswith((".", ",", ";", ":"))
+        )
+        if is_heading:
+            current = {"title": line, "lines": []}
+            sections.append(current)
+        elif current is not None and line:
+            current["lines"].append(line)
+
+    result = [
+        {"title": s["title"], "text": " ".join(s["lines"]).strip()}
+        for s in sections if s["lines"]
+    ]
+    if result:
+        return result
+
+    # No headings: use paragraphs.
+    for para in re.split(r"\n\s*\n", kb_text):
+        para = " ".join(para.split())
+        if para:
+            title = " ".join(para.split()[:6]) + ("..." if len(para.split()) > 6 else "")
+            result.append({"title": title, "text": para})
+    return result or [{"title": "Knowledge base", "text": kb_text.strip()}]
+
+
+# These two must stay in THIS file so every function shares the same copy.
+_EMBEDDER = None
+_SECTION_CACHE = {"key": None, "sections": [], "vecs": None}
+
+
+def _get_embedder():
+    """Load the embedding model once (same model the faithfulness checker uses)."""
+    global _EMBEDDER
+    if _EMBEDDER is None:
+        try:
+            from langchain_huggingface import HuggingFaceEmbeddings
+        except ImportError:
+            from langchain_community.embeddings import HuggingFaceEmbeddings
+        _EMBEDDER = HuggingFaceEmbeddings(
+            model_name=EMBEDDING_MODEL
+        )
+    return _EMBEDDER
+
+
+def get_sections(kb_text: str):
+    """Sections + their embeddings, rebuilt only when the KB text changes."""
+    key = hashlib.md5(kb_text.encode("utf-8")).hexdigest()
+    if _SECTION_CACHE["key"] != key:
+        sections = split_sections(kb_text)
+        vecs = None
+        try:
+            vecs = _get_embedder().embed_documents(
+                [f"{s['title']}. {s['text']}" for s in sections]
+            )
+        except Exception as e:
+            print(f"Section embedding error: {e}")
+        _SECTION_CACHE.update(key=key, sections=sections, vecs=vecs)
+    return _SECTION_CACHE["sections"], _SECTION_CACHE["vecs"]
+
+
+def _cosine(a, b) -> float:
+    a, b = np.array(a), np.array(b)
+    denom = np.linalg.norm(a) * np.linalg.norm(b)
+    return float(np.dot(a, b) / denom) if denom > 0 else 0.0
+
+
+def rank_sections(sections, vecs, query: str, top_n: int) -> list:
+    """The top_n sections most similar to the query (all of them if embeddings fail)."""
+    try:
+        if vecs is None:
+            raise ValueError("no section embeddings")
+        qv = _get_embedder().embed_query(query)
+        scored = sorted(
+            ((_cosine(qv, v), i) for i, v in enumerate(vecs)), reverse=True
+        )
+        return [sections[i] for _, i in scored[:top_n]]
+    except Exception as e:
+        print(f"Section ranking error: {e}")
+        return sections[:MAX_FALLBACK_SECTIONS]
+
+
+# ==========================================================================
+# 4. SECTION CHECKS: YES/NO checks, vague-word check, answer writing
+# ==========================================================================
+
+PRONOUN_HINT = re.compile(r"\b(it|its|that|this|these|those|they|them|one|same)\b", re.I)
+
+
+def standalone_question(history_messages, question: str) -> str:
+    """Rewrite a follow-up like 'and how long does it take?' as a full question."""
+    try:
+        response = chat_create(
+            model=CLARIFY_MODEL,
+            messages=[
+                {"role": "system", "content": STANDALONE_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Conversation so far:\n{history_snippet(history_messages[:-1])}\n\n"
+                        f"Latest message: {question}"
+                    ),
+                },
+            ],
+            temperature=0.0,
+        )
+        rewritten = (response.choices[0].message.content or "").strip().strip('"').strip()
+        return rewritten or question
+    except Exception as e:
+        print(f"Standalone-question rewrite error: {e}")
+        return question
+
+
+def _verdict_is_yes(text) -> bool:
+    """Read 'VERDICT: YES/NO' at the end of the reply (a plain YES/NO also works)."""
+    t = (text or "").strip().upper()
+    if "VERDICT:" in t:
+        t = t.split("VERDICT:")[-1].strip()
+    return t.startswith("YES")
+
+
+def section_answers(section, question: str) -> bool:
+    """Focused check: does THIS one section answer the question?"""
+    try:
+        response = chat_create(
+            model=CLARIFY_MODEL,
+            messages=[
+                {"role": "system", "content": SECTION_ANSWERS_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"PASSAGE ({section['title']}):\n{section['text']}\n\n"
+                        f"QUESTION: {question}"
+                    ),
+                },
+            ],
+            temperature=0.0,
+        )
+        return _verdict_is_yes(response.choices[0].message.content)
+    except Exception as e:
+        print(f"Section check error: {e}")
+        return False  # safe direction: never offer an option we couldn't verify
+
+
+def find_supporting_sections(sections, vecs, query: str):
+    """
+    Returns (supporting, ranked).
+      ranked     = the top sections matched to the query.
+      supporting = the ones that really answer it (checked in parallel).
+    """
+    ranked = rank_sections(sections, vecs, query, CANDIDATE_SECTIONS)
+    debug("top matching sections", [s["title"] for s in ranked])
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        flags = list(pool.map(lambda s: section_answers(s, query), ranked))
+
+    for s, ok in zip(ranked, flags):
+        debug(f"does section answer it? {s['title']}", ok)
+    supporting = [s for s, ok in zip(ranked, flags) if ok]
+    return supporting, ranked
+
+
+def has_dangling_reference(history_messages, question: str) -> bool:
+    """Does the question depend on a vague word ('it', 'that') the chat never explains?"""
+    if not PRONOUN_HINT.search(question):
+        return False
+    try:
+        response = chat_create(
+            model=CLARIFY_MODEL,
+            messages=[
+                {"role": "system", "content": DANGLING_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Conversation so far:\n{history_snippet(history_messages[:-1])}\n\n"
+                        f"Latest message: {question}"
+                    ),
+                },
+            ],
+            temperature=0.0,
+        )
+        return (response.choices[0].message.content or "").strip().upper().startswith("YES")
+    except Exception as e:
+        print(f"Dangling-reference check error: {e}")
+        return False  # fail-open: carry on with the normal flow
+
+
+def section_relevant(section, question: str) -> bool:
+    """Loose check: does this section hold the KIND of information the question asks for?"""
+    try:
+        response = chat_create(
+            model=CLARIFY_MODEL,
+            messages=[
+                {"role": "system", "content": LOOSE_RELEVANCE_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"PASSAGE ({section['title']}):\n{section['text']}\n\n"
+                        f"QUESTION: {question}"
+                    ),
+                },
+            ],
+            temperature=0.0,
+        )
+        return (response.choices[0].message.content or "").strip().upper().startswith("YES")
+    except Exception as e:
+        print(f"Loose section check error: {e}")
+        return False
+
+
+def find_related_sections(sections, vecs, query: str):
+    """For vague questions: the sections that could be what the user means."""
+    ranked = rank_sections(sections, vecs, query, CANDIDATE_SECTIONS)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        flags = list(pool.map(lambda s: section_relevant(s, query), ranked))
+    for s, ok in zip(ranked, flags):
+        debug(f"could this section be what the user means? {s['title']}", ok)
+    return [s for s, ok in zip(ranked, flags) if ok]
+
+
+def generate_answer(question: str, passages_text: str) -> str:
+    system = (
+        ANSWER_SYSTEM_PROMPT
+        .replace("__NO_ANSWER__", NO_ANSWER_SENTENCE)
+        .replace("__PASSAGES__", passages_text)
+    )
+    response = chat_create(
+        model=ANSWER_MODEL,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": question},
+        ],
+        temperature=0.0,
+    )
+    return (response.choices[0].message.content or "").strip()
+
+
+# ==========================================================================
+# 5. CLARIFICATION: ask, save and judge clarifying questions
+# ==========================================================================
+
+def evaluate_clarification_reply(pending, reply, history_messages) -> dict:
+    """
+    Judge the user's reply to a clarifying question.
+    Returns {"outcome": RESOLVED | STILL_UNCLEAR | NEW_QUESTION,
+             "resolved_question": str | None,
+             "chosen": [section titles]}
+    """
+    titles = [o["label"] for o in pending.get("options", [])]
+    options_text = "\n".join(f"- {t}" for t in titles) or "(none recorded)"
+
+    prompt = f"""You are checking a user's reply to a clarifying question asked by a company IT-helpdesk chatbot.
+
+Conversation so far:
+{history_snippet(history_messages)}
+
+The user's original question: {pending['original_question']}
+The chatbot's clarifying question: {pending['clarifying_question']}
+The options the chatbot offered:
+{options_text}
+The user's reply: {reply}
+
+Decide which ONE outcome applies:
+- RESOLVED: the reply answers the clarifying question well enough that the original question can now be answered. This includes picking one of the options, picking several or all of them, or naming a different specific subject.
+- STILL_UNCLEAR: the reply is vague, partial, "I don't know", or otherwise does not answer the clarifying question, so the original question still cannot be answered.
+- NEW_QUESTION: the reply ignores the clarifying question and is a new, different question.
+
+Return JSON only:
+{{
+  "outcome": "RESOLVED" or "STILL_UNCLEAR" or "NEW_QUESTION",
+  "chosen": [exact option names from the list above that the user picked, or an empty list],
+  "resolved_question": string or null
+}}
+
+Rules:
+- For RESOLVED, resolved_question must be ONE complete standalone question that combines the original question and the user's reply, understandable without the conversation. If the user chose several or all options, the question must cover all of them. Do not answer it.
+- If the user names a specific subject that is NOT in the list of options (for example "I mean my printer"), that is RESOLVED with "chosen" set to an empty list. It is NOT STILL_UNCLEAR, even if you think the chatbot may not cover that subject. In that case resolved_question must be the original question applied to what the user named (for example "How long does it take for my printer?").
+- If only ONE option was offered, the chatbot was asking the user to confirm it. A reply like "yes", "yeah", "correct" or "that one" means RESOLVED with that option in "chosen". A reply like "no" or "not that" means STILL_UNCLEAR.
+- "chosen" may only contain option names copied exactly from the list. If the user named something that is not in the list, use an empty list.
+- Otherwise set resolved_question to null.
+"""
+    response = client.chat.completions.create(
+        model=CLARIFY_MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.0,
+    )
+    data = parse_json(response.choices[0].message.content or "{}")
+
+    offered = {t.lower(): t for t in titles}
+    chosen = []
+    for c in data.get("chosen", []) or []:
+        t = offered.get(str(c).strip().lower())
+        if t and t not in chosen:
+            chosen.append(t)
+    data["chosen"] = chosen
+    return data
+
+
+def find_pending_clarification(messages, user_idx):
+    """
+    If the assistant's last message was a clarifying question, return its saved
+    state. Expected shape of the history:
+        [..., user (has "clarification" state), assistant (the question), current user]
+    """
+    if user_idx >= 2:
+        prev_assistant = messages[user_idx - 1]
+        prev_user = messages[user_idx - 2]
+        if prev_assistant.get("role") == "assistant" and prev_user.get("role") == "user":
+            state = prev_user.get(CLARIFY_KEY)
+            if state and state.get("clarifying_question") == prev_assistant.get("content"):
+                return state
+    return None
+
+
+def ask_clarification(messages, user_idx, original_question, options, attempts) -> str:
+    """
+    Build the clarifying question from the KB SECTION TITLES only, remember that
+    a reply is pending (stored on the user's message), and return the text.
+    """
+    labels = [o["label"] for o in options]
+    if len(labels) == 1:
+        joined = labels[0]
+    elif len(labels) == 2:
+        joined = f"{labels[0]} or {labels[1]}"
+    else:
+        joined = ", ".join(labels[:-1]) + f", or {labels[-1]}"
+
+    if attempts <= 1:
+        text = f"To make sure I give you the right answer, are you asking about {joined}?"
+    else:
+        text = f"I want to be sure I help with the right thing. Are you asking about {joined}?"
+
+    messages[user_idx][CLARIFY_KEY] = {
+        "original_question": original_question,
+        "clarifying_question": text,
+        "options": options,
+        "attempts": attempts,
+    }
+    return text
+
+
+# ==========================================================================
+# 6. MAIN FUNCTION: get_ai_response() runs the whole flow
+# ==========================================================================
 
 def get_ai_response(messages):
     user_idx = next((i for i in range(len(messages) - 1, -1, -1)
